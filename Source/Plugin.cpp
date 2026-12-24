@@ -19,9 +19,16 @@ static APVTS::ParameterLayout createLayout()
     juce::NormalisableRange<float> gainRange (-70.0f, 36.0f, 0.1f);
     gainRange.setSkewForCentre (0.0f);   // 0 dB in the middle of the knob
 
+    // true logarithmic frequency scale: equal knob travel per octave
+    juce::NormalisableRange<float> freqRange (
+        20.0f, 20000.0f,
+        [] (float lo, float hi, float p) { return lo * std::pow (hi / lo, p); },
+        [] (float lo, float hi, float v) { return std::log (v / lo) / std::log (hi / lo); },
+        [] (float lo, float hi, float v) { return juce::jlimit (lo, hi, std::round (v)); });
+
     return { param ("gain", "Gain", gainRange, 0.0f),
-             param ("hp",  "High Pass", range (20.0f, 20000.0f, 640.0f, 1.0f), 20.0f),
-             param ("lp",  "Low Pass",  range (20.0f, 20000.0f, 640.0f, 1.0f), 20000.0f),
+             param ("hp",  "High Pass", freqRange, 20.0f),
+             param ("lp",  "Low Pass",  freqRange, 20000.0f),
              param ("res", "Res",       range (0.5f, 8.0f, 1.5f, 0.01f), 0.707f),
              std::make_unique<juce::AudioParameterChoice> (juce::ParameterID { "slope", 1 }, "Slope",
                                                            juce::StringArray { "12", "24" }, 0) };
@@ -167,6 +174,15 @@ struct PurpleLook : juce::LookAndFeel_V4
         g.setColour (juce::Colour (0xff1d1d1f));
         g.drawLine ({ c.getPointOnCircumference (20.0f * u, angle),
                       c.getPointOnCircumference (30.0f * u, angle) }, 4.0f * u);
+
+        if (slider.getName() == "hp" || slider.getName() == "lp")   // frequency inside the big knobs
+        {
+            g.setColour (juce::Colour (0xff48484c));
+            g.setFont (juce::FontOptions (11.0f));
+            g.drawText (juce::String (juce::roundToInt (slider.getValue())),
+                        juce::Rectangle<float> (36.0f * u, 14.0f).withCentre (c),
+                        juce::Justification::centred, false);
+        }
     }
 
     void drawButtonBackground (juce::Graphics& g, juce::Button& b, const juce::Colour&,
@@ -220,14 +236,16 @@ public:
     {
         g.drawImage (background, getLocalBounds().toFloat());
         drawCurve (g);
+        drawValueBox (g, res.slider, 2);
+        drawValueBox (g, gain.slider, 1);
     }
 
     void resized() override
     {
         hp.slider.setBounds   (31, 36, 88, 88);
         lp.slider.setBounds   (441, 36, 88, 88);
-        res.slider.setBounds  (51, 193, 48, 48);
-        gain.slider.setBounds (461, 193, 48, 48);
+        res.slider.setBounds  (51, 201, 48, 48);
+        gain.slider.setBounds (461, 201, 48, 48);
         b12.setBounds (202, 202, 66, 30);
         b24.setBounds (292, 202, 66, 30);
         renderBackground();
@@ -244,7 +262,6 @@ private:
     {
         k.slider.setName (id);
         k.link = std::make_unique<APVTS::SliderAttachment> (proc.state, id, k.slider);
-        k.slider.setPopupDisplayEnabled (true, false, this);
         addAndMakeVisible (k.slider);
     }
 
@@ -252,8 +269,26 @@ private:
 
     void timerCallback() override
     {
-        const std::array<float, 4> now { value ("hp"), value ("lp"), value ("res"), value ("slope") };
-        if (now != shown) { shown = now; repaint (150, 16, 260, 148); }
+        const std::array<float, 5> now { value ("hp"), value ("lp"), value ("res"), value ("slope"), value ("gain") };
+        if (now != shown) { shown = now; repaint(); }
+    }
+
+    // value read-out above the small knobs
+    void drawValueBox (juce::Graphics& g, const juce::Slider& s, int decimals)
+    {
+        const double v = s.getValue();
+        juce::String text = decimals > 0 ? juce::String (v, decimals) : juce::String (juce::roundToInt (v));
+        if (s.getName() == "gain" && v > 0.05)
+            text = "+" + text;
+
+        const bool large = s.getWidth() > 60;
+        const float h = large ? 18.0f : 14.0f;
+        auto box = juce::Rectangle<float> (large ? 52.0f : 40.0f, h)
+                       .withCentre ({ (float) s.getBounds().getCentreX(), (float) s.getY() - h * 0.5f - 2.0f });
+
+        g.setColour (juce::Colour (0xffe4e0f4));   // no box: text sits on the purple
+        g.setFont (juce::FontOptions (large ? 12.0f : 10.0f));
+        g.drawText (text, box, juce::Justification::centred, false);
     }
 
     static float freqToX (float f) { return 165.0f + 230.0f * std::log10 (f / 20.0f) / 3.0f; }
@@ -355,8 +390,8 @@ private:
         g.setFont (juce::FontOptions (13.0f));
         g.drawText ("High pass", 15, 139, 120, 18, juce::Justification::centred);
         g.drawText ("Low pass", 425, 139, 120, 18, juce::Justification::centred);
-        g.drawText ("Res", 15, 246, 120, 16, juce::Justification::centred);
-        g.drawText ("Gain", 425, 246, 120, 16, juce::Justification::centred);
+        g.drawText ("Res", 15, 251, 120, 16, juce::Justification::centred);
+        g.drawText ("Gain", 425, 251, 120, 16, juce::Justification::centred);
     }
 
     FilterProcessor& proc;
@@ -365,7 +400,7 @@ private:
     juce::TextButton b12 { "12 dB" }, b24 { "24 dB" };
     juce::ParameterAttachment slope;
     juce::Image background;
-    std::array<float, 4> shown {};
+    std::array<float, 5> shown {};
 };
 
 juce::AudioProcessorEditor* FilterProcessor::createEditor() { return new FilterEditor (*this); }
