@@ -16,7 +16,11 @@ static APVTS::ParameterLayout createLayout()
     {
         return std::make_unique<juce::AudioParameterFloat> (juce::ParameterID { id, 1 }, name, r, def);
     };
-    return { param ("hp",  "High Pass", range (20.0f, 20000.0f, 640.0f, 1.0f), 20.0f),
+    juce::NormalisableRange<float> gainRange (-70.0f, 36.0f, 0.1f);
+    gainRange.setSkewForCentre (0.0f);   // 0 dB in the middle of the knob
+
+    return { param ("gain", "Gain", gainRange, 0.0f),
+             param ("hp",  "High Pass", range (20.0f, 20000.0f, 640.0f, 1.0f), 20.0f),
              param ("lp",  "Low Pass",  range (20.0f, 20000.0f, 640.0f, 1.0f), 20000.0f),
              param ("res", "Res",       range (0.5f, 8.0f, 1.5f, 0.01f), 0.707f),
              std::make_unique<juce::AudioParameterChoice> (juce::ParameterID { "slope", 1 }, "Slope",
@@ -46,6 +50,8 @@ public:
         lpHz.setCurrentAndTargetValue (get ("lp"));
         res.setCurrentAndTargetValue (get ("res"));
         steep.setCurrentAndTargetValue (get ("slope"));
+        gain.reset (sampleRate, 0.02);
+        gain.setCurrentAndTargetValue (juce::Decibels::decibelsToGain (get ("gain"), -70.0f));
     }
 
     void processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override
@@ -55,6 +61,7 @@ public:
         lpHz.setTargetValue (get ("lp"));
         res.setTargetValue (get ("res"));
         steep.setTargetValue (get ("slope"));
+        gain.setTargetValue (juce::Decibels::decibelsToGain (get ("gain"), -70.0f));
 
         for (int i = 0; i < buffer.getNumSamples(); ++i)
         {
@@ -67,6 +74,8 @@ public:
             lp1.setCutoffFrequency (l);  lp2.setCutoffFrequency (l);
             hp1.setResonance (q);        lp1.setResonance (q);   // hp2/lp2 keep 0.707
 
+            const float g = gain.getNextValue();
+
             for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
             {
                 float x = buffer.getSample (ch, i);
@@ -74,7 +83,7 @@ public:
                 x = a + mix * (hp2.processSample (ch, a) - a);
                 const float b = lp1.processSample (ch, x);
                 x = b + mix * (lp2.processSample (ch, b) - b);
-                buffer.setSample (ch, i, x);
+                buffer.setSample (ch, i, juce::jlimit (-2.0f, 2.0f, x * g));   // safety ceiling: +6 dBFS
             }
         }
     }
@@ -115,83 +124,113 @@ private:
 
     Filter hp1, hp2, lp1, lp2;
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Multiplicative> hpHz, lpHz;
-    juce::SmoothedValue<float> res, steep;
+    juce::SmoothedValue<float> res, steep, gain;
     float maxHz = 20000.0f;
 };
 
-struct MinimalLook : juce::LookAndFeel_V4
+// ===== "Purple Filter" interface =====
+struct PurpleLook : juce::LookAndFeel_V4
 {
-    MinimalLook()
+    PurpleLook()
     {
-        setColour (juce::TextButton::buttonColourId, juce::Colour (0xff111113));
-        setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xfff2f2f2));
-        setColour (juce::TextButton::textColourOffId, juce::Colour (0xff9a9aa2));
-        setColour (juce::TextButton::textColourOnId, juce::Colour (0xff111113));
+        setColour (juce::TextButton::textColourOffId, juce::Colour (0xffaaaaaa));
+        setColour (juce::TextButton::textColourOnId,  juce::Colour (0xffffd23a));
     }
 
     void drawRotarySlider (juce::Graphics& g, int x, int y, int w, int h, float pos,
-                           float start, float end, juce::Slider&) override
+                           float start, float end, juce::Slider& slider) override
     {
-        auto area = juce::Rectangle<int> (x, y, w, h).toFloat();
-        const float r = juce::jmin (area.getWidth(), area.getHeight()) * 0.5f - 2.0f;
-        const auto c = area.getCentre();
-        auto circle = juce::Rectangle<float> (r * 2.0f, r * 2.0f).withCentre (c);
-        g.setColour (juce::Colour (0xff1d1d20));  g.fillEllipse (circle);
-        g.setColour (juce::Colour (0xff34343a));  g.drawEllipse (circle, 2.0f);
-
+        const auto c = juce::Rectangle<int> (x, y, w, h).toFloat().getCentre();
+        const float r = (float) juce::jmin (w, h) * 0.5f;
+        const float u = r / 44.0f;
         const float angle = start + pos * (end - start);
-        g.setColour (juce::Colour (0xfff2f2f2));
-        g.drawLine ({ c.getPointOnCircumference (r * 0.5f, angle),
-                      c.getPointOnCircumference (r * 0.85f, angle) }, 3.0f);
+        const bool bipolar = slider.getName() == "gain";
+
+        auto disc = [&] (float radius, juce::uint32 colour)
+        {
+            g.setColour (juce::Colour (colour));
+            g.fillEllipse (c.x - radius, c.y - radius, radius * 2.0f, radius * 2.0f);
+        };
+
+        disc (r, 0xff1d1d1f);
+
+        juce::Path arc;
+        const float from = bipolar ? (start + end) * 0.5f : start;
+        arc.addCentredArc (c.x, c.y, 38.0f * u, 38.0f * u, 0.0f,
+                           juce::jmin (from, angle), juce::jmax (from, angle), true);
+        g.setColour (juce::Colour (0xffffd23a));
+        g.strokePath (arc, juce::PathStrokeType (5.0f * u, juce::PathStrokeType::curved,
+                                                 juce::PathStrokeType::rounded));
+        disc (32.0f * u, 0xffe9e9e6);
+        disc (18.0f * u, 0xffcfcfcb);
+
+        g.setColour (juce::Colour (0xff1d1d1f));
+        g.drawLine ({ c.getPointOnCircumference (20.0f * u, angle),
+                      c.getPointOnCircumference (30.0f * u, angle) }, 4.0f * u);
+    }
+
+    void drawButtonBackground (juce::Graphics& g, juce::Button& b, const juce::Colour&,
+                               bool over, bool) override
+    {
+        g.setColour (juce::Colour (over ? 0xff2e2e2e : 0xff222222));
+        g.fillRoundedRectangle (b.getLocalBounds().toFloat(), 4.0f);
+    }
+
+    juce::Font getTextButtonFont (juce::TextButton&, int) override
+    {
+        return juce::Font (juce::FontOptions (13.0f));
     }
 };
 
-class FilterEditor : public juce::AudioProcessorEditor
+class FilterEditor : public juce::AudioProcessorEditor, private juce::Timer
 {
 public:
     explicit FilterEditor (FilterProcessor& p)
-        : AudioProcessorEditor (p),
+        : AudioProcessorEditor (p), proc (p),
           slope (*p.state.getParameter ("slope"), [this] (float v)
           {
               (v < 0.5f ? b12 : b24).setToggleState (true, juce::dontSendNotification);
           })
     {
         setLookAndFeel (&look);
-        setup (p.state, hp, "hp");
-        setup (p.state, lp, "lp");
-        setup (p.state, res, "res");
+        setup (hp, "hp");
+        setup (lp, "lp");
+        setup (res, "res");
+        setup (gain, "gain");
+        gain.slider.setDoubleClickReturnValue (true, 0.0);
 
-        for (auto* b : { &b12, &b24 })
-        {
-            b->setClickingTogglesState (true);
-            b->setRadioGroupId (1);
-            addAndMakeVisible (b);
-        }
+        b12.setClickingTogglesState (true);
+        b24.setClickingTogglesState (true);
+        b12.setRadioGroupId (1);
+        b24.setRadioGroupId (1);
+        addAndMakeVisible (b12);
+        addAndMakeVisible (b24);
         b12.onClick = [this] { slope.setValueAsCompleteGesture (0.0f); };
         b24.onClick = [this] { slope.setValueAsCompleteGesture (1.0f); };
         slope.sendInitialUpdate();
-        setSize (520, 220);
+
+        setOpaque (true);
+        setSize (560, 270);
+        startTimerHz (30);
     }
 
     ~FilterEditor() override { setLookAndFeel (nullptr); }
 
     void paint (juce::Graphics& g) override
     {
-        g.fillAll (juce::Colour (0xff111113));
-        g.setColour (juce::Colour (0xff9a9aa2));
-        g.setFont (juce::FontOptions (11.0f));
-        g.drawText ("HIGH PASS", 32, 164, 128, 16, juce::Justification::centred);
-        g.drawText ("LOW PASS", 360, 164, 128, 16, juce::Justification::centred);
-        g.drawText ("RES", 196, 186, 128, 16, juce::Justification::centred);
+        g.drawImage (background, getLocalBounds().toFloat());
+        drawCurve (g);
     }
 
     void resized() override
     {
-        hp.slider.setBounds (32, 30, 128, 128);
-        lp.slider.setBounds (360, 30, 128, 128);
-        b12.setBounds (216, 30, 44, 36);
-        b24.setBounds (260, 30, 44, 36);
-        res.slider.setBounds (232, 124, 56, 56);
+        hp.slider.setBounds   (31, 36, 88, 88);
+        lp.slider.setBounds   (441, 36, 88, 88);
+        res.slider.setBounds  (51, 193, 48, 48);
+        gain.slider.setBounds (461, 193, 48, 48);
+        b12.setBounds (202, 202, 66, 30);
+        b24.setBounds (292, 202, 66, 30);
+        renderBackground();
     }
 
 private:
@@ -201,17 +240,132 @@ private:
         std::unique_ptr<APVTS::SliderAttachment> link;
     };
 
-    void setup (APVTS& state, Knob& k, const char* id)
+    void setup (Knob& k, const char* id)
     {
-        k.link = std::make_unique<APVTS::SliderAttachment> (state, id, k.slider);
-        k.slider.setPopupDisplayEnabled (true, true, this);   // shows value while dragging
+        k.slider.setName (id);
+        k.link = std::make_unique<APVTS::SliderAttachment> (proc.state, id, k.slider);
+        k.slider.setPopupDisplayEnabled (true, false, this);
         addAndMakeVisible (k.slider);
     }
 
-    MinimalLook look;
-    Knob hp, lp, res;
-    juce::TextButton b12 { "12" }, b24 { "24" };
+    float value (const char* id) const { return proc.state.getRawParameterValue (id)->load(); }
+
+    void timerCallback() override
+    {
+        const std::array<float, 4> now { value ("hp"), value ("lp"), value ("res"), value ("slope") };
+        if (now != shown) { shown = now; repaint (150, 16, 260, 148); }
+    }
+
+    static float freqToX (float f) { return 165.0f + 230.0f * std::log10 (f / 20.0f) / 3.0f; }
+
+    void drawCurve (juce::Graphics& g)
+    {
+        const double sr = proc.getSampleRate() > 0 ? proc.getSampleRate() : 48000.0;
+        auto warp = [sr] (double f) { return std::tan (juce::MathConstants<double>::pi * juce::jmin (f, sr * 0.49) / sr); };
+        const double hpW = warp (value ("hp")), lpW = warp (value ("lp")), q = value ("res");
+        const bool steep = value ("slope") > 0.5f;
+
+        auto magnitude = [] (double w, double Q, bool high)
+        {
+            const double d = std::sqrt ((1.0 - w * w) * (1.0 - w * w) + (w / Q) * (w / Q));
+            return (high ? w * w : 1.0) / d;
+        };
+
+        juce::Path curve;
+        for (int i = 0; i <= 230; ++i)
+        {
+            const double f = 20.0 * std::pow (1000.0, i / 230.0);
+            const double a = warp (f) / hpW, b = warp (f) / lpW;
+            double m = magnitude (a, q, true) * magnitude (b, q, false);
+            if (steep)
+                m *= magnitude (a, 0.70710678, true) * magnitude (b, 0.70710678, false);
+
+            const float db = (float) juce::Decibels::gainToDecibels (m, -100.0);
+            const float y = juce::jmap (db, 21.0f, -36.0f, 22.0f, 142.0f);
+            if (i == 0) curve.startNewSubPath (165.0f, y);
+            else        curve.lineTo (165.0f + (float) i, y);
+        }
+
+        juce::Graphics::ScopedSaveState save (g);
+        g.reduceClipRegion (156, 20, 248, 126);
+        g.setColour (juce::Colour (0xffffd23a));
+        g.strokePath (curve, juce::PathStrokeType (3.0f, juce::PathStrokeType::curved));
+    }
+
+    void renderBackground()   // drawn once, at 2x for sharp screens
+    {
+        background = juce::Image (juce::Image::RGB, 1120, 540, true);
+        juce::Graphics g (background);
+        g.addTransform (juce::AffineTransform::scale (2.0f));
+
+        g.setColour (juce::Colour (0xff575756));  g.fillRect (0, 0, 560, 180);
+        g.setColour (juce::Colour (0xff473886));  g.fillRect (0, 180, 560, 90);
+
+        juce::Random rnd (7);   // brushed aluminium, very light
+        for (float y = 0.0f; y < 270.0f; y += 0.5f)
+            for (float x = -rnd.nextFloat() * 80.0f; x < 560.0f;)
+            {
+                const float len = 30.0f + rnd.nextFloat() * 110.0f;
+                const float a = rnd.nextFloat() * 0.035f;
+                g.setColour ((rnd.nextBool() ? juce::Colours::white : juce::Colours::black).withAlpha (a));
+                g.fillRect (x, y, len, 0.5f);
+                x += len;
+            }
+
+        // embossed divider
+        g.setColour (juce::Colour (0xff6b6b69));  g.fillRect (0, 175, 560, 2);
+        g.setColour (juce::Colour (0xff232225));  g.fillRect (0, 177, 560, 4);
+        g.setColour (juce::Colour (0xff62549e));  g.fillRect (0, 181, 560, 2);
+
+        // soft 3D edges
+        const auto black = juce::Colours::black, white = juce::Colours::white;
+        juce::ColourGradient sides (black.withAlpha (0.32f), 0, 0, black.withAlpha (0.32f), 560, 0, false);
+        sides.addColour (0.025, black.withAlpha (0.17f));
+        sides.addColour (0.06,  black.withAlpha (0.07f));
+        sides.addColour (0.13,  black.withAlpha (0.0f));
+        sides.addColour (0.87,  black.withAlpha (0.0f));
+        sides.addColour (0.94,  black.withAlpha (0.07f));
+        sides.addColour (0.975, black.withAlpha (0.17f));
+        g.setGradientFill (sides);
+        g.fillRect (0, 0, 560, 270);
+
+        juce::ColourGradient top (white.withAlpha (0.12f), 0, 0, white.withAlpha (0.0f), 0, 22, false);
+        g.setGradientFill (top);
+        g.fillRect (0, 0, 560, 22);
+        juce::ColourGradient bottom (black.withAlpha (0.0f), 0, 238, black.withAlpha (0.28f), 0, 270, false);
+        bottom.addColour (0.6, black.withAlpha (0.1f));
+        g.setGradientFill (bottom);
+        g.fillRect (0, 238, 560, 32);
+
+        // screen
+        g.setColour (juce::Colour (0xff111214));
+        g.fillRoundedRectangle (150.0f, 16.0f, 260.0f, 148.0f, 10.0f);
+        g.setColour (juce::Colour (0xff3a3a39));
+        g.drawRoundedRectangle (150.0f, 16.0f, 260.0f, 148.0f, 10.0f, 3.0f);
+
+        g.setColour (juce::Colour (0xff64666b));
+        g.setFont (juce::FontOptions (9.0f));
+        const float freqs[] = { 20.0f, 100.0f, 500.0f, 1000.0f, 3000.0f, 10000.0f, 20000.0f };
+        const char* names[] = { "20", "100", "500", "1k", "3k", "10k", "20k" };
+        for (int i = 0; i < 7; ++i)
+            g.drawText (names[i], juce::Rectangle<float> (24.0f, 12.0f).withCentre ({ freqToX (freqs[i]), 154.0f }),
+                        juce::Justification::centred, false);
+
+        g.setColour (juce::Colours::white);
+        g.setFont (juce::FontOptions (13.0f));
+        g.drawText ("High pass", 15, 139, 120, 18, juce::Justification::centred);
+        g.drawText ("Low pass", 425, 139, 120, 18, juce::Justification::centred);
+        g.drawText ("Res", 15, 246, 120, 16, juce::Justification::centred);
+        g.drawText ("Gain", 425, 246, 120, 16, juce::Justification::centred);
+    }
+
+    FilterProcessor& proc;
+    PurpleLook look;
+    Knob hp, lp, res, gain;
+    juce::TextButton b12 { "12 dB" }, b24 { "24 dB" };
     juce::ParameterAttachment slope;
+    juce::Image background;
+    std::array<float, 4> shown {};
 };
 
 juce::AudioProcessorEditor* FilterProcessor::createEditor() { return new FilterEditor (*this); }
