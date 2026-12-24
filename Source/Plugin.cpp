@@ -58,6 +58,10 @@ public:
         res.setCurrentAndTargetValue (get ("res"));
         steep.setCurrentAndTargetValue (get ("slope"));
         gain.reset (sampleRate, 0.02);
+        hpOn.reset (sampleRate, 0.02);
+        lpOn.reset (sampleRate, 0.02);
+        hpOn.setCurrentAndTargetValue (get ("hp") > 20.5f ? 1.0f : 0.0f);
+        lpOn.setCurrentAndTargetValue (get ("lp") < 19999.5f ? 1.0f : 0.0f);
         gain.setCurrentAndTargetValue (juce::Decibels::decibelsToGain (get ("gain"), -70.0f));
     }
 
@@ -69,6 +73,9 @@ public:
         res.setTargetValue (get ("res"));
         steep.setTargetValue (get ("slope"));
         gain.setTargetValue (juce::Decibels::decibelsToGain (get ("gain"), -70.0f));
+        // automatic bypass at the ends of the knobs
+        hpOn.setTargetValue (get ("hp") > 20.5f ? 1.0f : 0.0f);
+        lpOn.setTargetValue (get ("lp") < 19999.5f ? 1.0f : 0.0f);
 
         for (int i = 0; i < buffer.getNumSamples(); ++i)
         {
@@ -82,14 +89,18 @@ public:
             hp1.setResonance (q);        lp1.setResonance (q);   // hp2/lp2 keep 0.707
 
             const float g = gain.getNextValue();
+            const float hpMix = hpOn.getNextValue();
+            const float lpMix = lpOn.getNextValue();
 
             for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
             {
                 float x = buffer.getSample (ch, i);
                 const float a = hp1.processSample (ch, x);
-                x = a + mix * (hp2.processSample (ch, a) - a);
+                const float highPassed = a + mix * (hp2.processSample (ch, a) - a);
+                x += hpMix * (highPassed - x);   // filters keep running, so no clicks
                 const float b = lp1.processSample (ch, x);
-                x = b + mix * (lp2.processSample (ch, b) - b);
+                const float lowPassed = b + mix * (lp2.processSample (ch, b) - b);
+                x += lpMix * (lowPassed - x);
                 buffer.setSample (ch, i, juce::jlimit (-2.0f, 2.0f, x * g));   // safety ceiling: +6 dBFS
             }
         }
@@ -104,7 +115,7 @@ public:
 
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override                 { return true; }
-    const juce::String getName() const override     { return "Aviv Filter"; }
+    const juce::String getName() const override     { return "aFilter"; }
     bool acceptsMidi() const override               { return false; }
     bool producesMidi() const override              { return false; }
     double getTailLengthSeconds() const override    { return 0.0; }
@@ -131,7 +142,7 @@ private:
 
     Filter hp1, hp2, lp1, lp2;
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Multiplicative> hpHz, lpHz;
-    juce::SmoothedValue<float> res, steep, gain;
+    juce::SmoothedValue<float> res, steep, gain, hpOn, lpOn;
     float maxHz = 20000.0f;
 };
 
@@ -311,9 +322,11 @@ private:
         {
             const double f = 20.0 * std::pow (1000.0, i / 230.0);
             const double a = warp (f) / hpW, b = warp (f) / lpW;
-            double m = magnitude (a, q, true) * magnitude (b, q, false);
-            if (steep)
-                m *= magnitude (a, 0.70710678, true) * magnitude (b, 0.70710678, false);
+            double m = 1.0;
+            if (value ("hp") > 20.5f)
+                m *= magnitude (a, q, true) * (steep ? magnitude (a, 0.70710678, true) : 1.0);
+            if (value ("lp") < 19999.5f)
+                m *= magnitude (b, q, false) * (steep ? magnitude (b, 0.70710678, false) : 1.0);
 
             const float db = (float) juce::Decibels::gainToDecibels (m, -100.0);
             const float y = juce::jmap (db, 21.0f, -36.0f, 22.0f, 142.0f);
