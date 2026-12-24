@@ -10,8 +10,8 @@ FetchContent_Declare(JUCE GIT_REPOSITORY https://github.com/juce-framework/JUCE.
 FetchContent_MakeAvailable(JUCE)
 
 juce_add_plugin(AvivFilter
-    PRODUCT_NAME "Aviv Filter"
-    COMPANY_NAME "Aviv Shriki"
+    PRODUCT_NAME "aFilter"
+    COMPANY_NAME "aPlugins"
     PLUGIN_MANUFACTURER_CODE Avsh
     PLUGIN_CODE Flt1
     FORMATS AU VST3
